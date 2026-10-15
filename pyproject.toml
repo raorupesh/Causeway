@@ -12,6 +12,7 @@ dependencies = [
     "matplotlib>=3.11.2",
     "networkx>=3.6.1",
     "numpy>=2.5.3",
+    "opentelemetry-proto>=1.30",
     "pandas>=3.0.5",
     "scikit-learn>=1.9.1",
     "statsmodels>=0.15.0",
@@ -23,10 +24,17 @@ requires = ["uv_build>=0.12.5,<0.13.0"]
 build-backend = "uv_build"
 
 [dependency-groups]
+demo = [
+    "opentelemetry-exporter-otlp-proto-http>=1.30",
+    "opentelemetry-sdk>=1.30",
+]
 dev = [
     "httpx>=0.28.1",
     "pytest>=9.1.1",
 ]
+
+[tool.uv]
+default-groups = ["dev", "demo"]
 
 [tool.pytest.ini_options]
 markers = ["slow: exercises the full API pipeline including Granger causality tests"]

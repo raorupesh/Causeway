@@ -102,12 +102,25 @@ class IsolationForestDetector:
         behind the incident start (as happens in a cascading failure), so
         this scans forward instead of only checking the nearest window.
         """
-        anomalous = []
+        return list(self.anomaly_onsets(current_metrics, incident_time, lookahead_minutes))
+
+    def anomaly_onsets(
+        self,
+        current_metrics: dict[str, ServiceTimeSeries],
+        incident_time: datetime,
+        lookahead_minutes: int = 15,
+    ) -> dict[str, datetime]:
+        """For each service with an anomalous window in
+        [incident_time, incident_time + lookahead_minutes], the timestamp of
+        its first anomalous window. Root cause analysis uses the onsets to
+        check that a candidate failed before the services it explains."""
+        onsets: dict[str, datetime] = {}
         for service, ts in current_metrics.items():
-            windows = self._windows_in_range(service, ts, incident_time, lookahead_minutes)
-            if any(self.score(service, w).is_anomalous for w in windows):
-                anomalous.append(service)
-        return anomalous
+            for w in self._windows_in_range(service, ts, incident_time, lookahead_minutes):
+                if self.score(service, w).is_anomalous:
+                    onsets[service] = w.timestamp
+                    break
+        return onsets
 
     def _windows_in_range(
         self,

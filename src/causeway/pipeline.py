@@ -123,11 +123,19 @@ class Pipeline:
         total_hours: int,
         normal_hours: int,
         extractor: TimeSeriesExtractor | None = None,
+        previous: Pipeline | None = None,
+        retrain_after: timedelta = timedelta(hours=1),
     ):
         self.repo = repo
         self.total_hours = total_hours
         self.normal_hours = normal_hours
         self.extractor = extractor or TimeSeriesExtractor()
+        # A pipeline replaced after new spans arrive hands over its causal
+        # graph and detector when the baseline they were fit on is unchanged.
+        self._previous = previous
+        self.retrain_after = retrain_after
+        # Set by the API: which ingest generation this pipeline reflects.
+        self.data_version = 0
         self._cache: dict[object, object] = {}
         self._locks: dict[object, threading.Lock] = {}
         self._locks_guard = threading.Lock()
@@ -151,20 +159,56 @@ class Pipeline:
         return self._cached("bundle", self._compute_bundle)
 
     def _compute_bundle(self) -> SeriesBundle:
-        services = self.repo.get_services()
-        if not services:
-            raise NoDataError("No data ingested yet — POST /demo/seed first")
-        spans = self.repo.get_spans()
-        window_start = min(s.start_time for s in spans)
+        time_range = self.repo.get_time_range()
+        if time_range is None:
+            raise NoDataError(
+                "No data ingested yet — POST /demo/seed or send OTLP traces to /v1/traces"
+            )
+        first, last = time_range
+        # The window covers the data actually present, up to total_hours. Once
+        # data runs past that, the window slides forward in whole minutes so
+        # the baseline is always the oldest normal_hours of the window.
+        data_minutes = int((last - first).total_seconds() // 60) + 1
+        total_minutes = self.total_hours * 60
+        window_start = first + timedelta(minutes=max(0, data_minutes - total_minutes))
+        window_minutes = min(data_minutes, total_minutes)
+
+        spans = self.repo.get_spans(since=window_start)
+        services = sorted({s.service_name for s in spans})
         series = {
-            s: self.extractor.extract(spans, s, window_start, self.total_hours) for s in services
+            s: self.extractor.extract(spans, s, window_start, window_minutes=window_minutes)
+            for s in services
         }
         timestamps = next(iter(series.values())).timestamps
-        return SeriesBundle(series=series, window_start=window_start, timestamps=timestamps)
+        bundle = SeriesBundle(series=series, window_start=window_start, timestamps=timestamps)
+        self._inherit_models(bundle)
+        return bundle
+
+    def _baseline_complete(self, bundle: SeriesBundle) -> bool:
+        return bundle.window_end >= bundle.window_start + timedelta(hours=self.normal_hours)
+
+    def _inherit_models(self, bundle: SeriesBundle) -> None:
+        previous, self._previous = self._previous, None
+        if previous is None or not previous.is_ready("bundle"):
+            return
+        old = previous.bundle()
+        shift = bundle.window_start - old.window_start
+        if (
+            previous._baseline_complete(old)
+            and timedelta(0) <= shift < self.retrain_after
+            and set(old.series) == set(bundle.series)
+        ):
+            for key in ("graph", "detector"):
+                if previous.is_ready(key):
+                    self._cache[key] = previous._cache[key]
 
     @property
     def baseline_end(self) -> datetime:
-        return self.bundle().window_start + timedelta(hours=self.normal_hours)
+        """End of the normal-traffic window the causal graph and anomaly
+        detector are fit on. Clamped to the data: with less than
+        normal_hours of data, everything so far is baseline."""
+        bundle = self.bundle()
+        return min(bundle.window_start + timedelta(hours=self.normal_hours), bundle.window_end)
 
     def normal_series(self) -> dict[str, ServiceTimeSeries]:
         normal_idx = self.normal_hours * 60
@@ -238,10 +282,12 @@ class Pipeline:
             ),
         )
 
-    def warm(self) -> None:
-        """Precompute everything, e.g. in a background task after seeding."""
+    def warm(self, graph: bool = True) -> None:
+        """Precompute derived data, e.g. in a background task after seeding.
+        graph=False skips the slow causal graph (it is built on first use)."""
         try:
             self.health()
-            self.graph()
+            if graph:
+                self.graph()
         except NoDataError:
             pass

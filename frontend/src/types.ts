@@ -3,6 +3,10 @@ export type Metric = 'latency_p99' | 'error_rate' | 'throughput';
 
 export interface Overview {
   seeded: boolean;
+  /** Changes whenever spans are seeded or ingested. */
+  data_version: number;
+  /** Whether POST /demo/seed is enabled on this server. */
+  demo_seed: boolean;
   services?: string[];
   window_start?: string;
   window_end?: string;
@@ -42,6 +46,8 @@ export interface RootCause {
   confidence: number | null;
   causal_chain: ChainLink[];
   anomalous_services: string[];
+  /** Anomalous services the root cause explains through the causal graph. */
+  explained_services: string[];
   total_propagation_minutes: number | null;
   message: string | null;
 }

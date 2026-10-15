@@ -32,16 +32,20 @@ class TimeSeriesExtractor:
         service: str,
         window_start: datetime,
         window_hours: int = 24,
+        window_minutes: int | None = None,
     ) -> ServiceTimeSeries:
+        """window_minutes, when given, overrides window_hours (real trace
+        data rarely covers a whole number of hours)."""
+        total_minutes = window_minutes if window_minutes is not None else window_hours * 60
         service_spans = [s for s in spans if s.service_name == service]
-        buckets = self._bucket_by_minute(service_spans, window_start, window_hours)
+        buckets = self._bucket_by_minute(service_spans, window_start, total_minutes)
 
         latency_series: list[float] = []
         error_series: list[float] = []
         throughput_series: list[float] = []
         timestamps: list[datetime] = []
 
-        n_buckets = (window_hours * 60) // self.BUCKET_SIZE_MINUTES
+        n_buckets = total_minutes // self.BUCKET_SIZE_MINUTES
         for i in range(n_buckets):
             bucket_time = window_start + timedelta(minutes=i * self.BUCKET_SIZE_MINUTES)
             bucket_spans = buckets.get(bucket_time, [])
@@ -70,10 +74,10 @@ class TimeSeriesExtractor:
         self,
         spans: list[Span],
         window_start: datetime,
-        window_hours: int,
+        total_minutes: int,
     ) -> dict[datetime, list[Span]]:
         buckets: dict[datetime, list[Span]] = defaultdict(list)
-        window_end = window_start + timedelta(hours=window_hours)
+        window_end = window_start + timedelta(minutes=total_minutes)
 
         for span in spans:
             if not (window_start <= span.start_time < window_end):

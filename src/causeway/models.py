@@ -75,6 +75,7 @@ class RootCauseReport:
     confidence: float | None = None
     causal_chain: list[dict] = field(default_factory=list)
     anomalous_services: list[str] = field(default_factory=list)
+    explained_services: list[str] = field(default_factory=list)
     total_propagation_minutes: int | None = None
     all_candidates: list[RootCauseCandidate] = field(default_factory=list)
     message: str | None = None

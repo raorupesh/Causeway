@@ -16,15 +16,25 @@ def client(tmp_path):
 
 
 @pytest.fixture(scope="module")
-def seeded(tmp_path_factory):
+def _seeded_dataset(tmp_path_factory):
     """One seeded dataset shared by every slow test in this module — seeding
     and building the causal graph is the expensive part."""
     db_path = tmp_path_factory.mktemp("seeded") / "test_causeway.db"
-    main_module.repo = SpanRepository(db_path=str(db_path))
-    client = TestClient(main_module.app)
-    seed_response = client.post("/demo/seed")
+    repo = SpanRepository(db_path=str(db_path))
+    main_module.repo = repo
+    main_module._last_seed_at = None
+    seed_response = TestClient(main_module.app).post("/demo/seed")
     assert seed_response.status_code == 200
-    return client, seed_response.json()
+    return repo, seed_response.json()
+
+
+@pytest.fixture()
+def seeded(_seeded_dataset):
+    """Points the app back at the shared dataset, since other tests swap
+    `main_module.repo` for an empty one."""
+    repo, seed = _seeded_dataset
+    main_module.repo = repo
+    return TestClient(main_module.app), seed
 
 
 def test_health(client):
@@ -44,7 +54,9 @@ def test_data_endpoints_require_seeded_data(client):
 
 
 def test_overview_reports_unseeded(client):
-    assert client.get("/api/overview").json() == {"seeded": False}
+    body = client.get("/api/overview").json()
+    assert body["seeded"] is False
+    assert body["demo_seed"] is True
 
 
 @pytest.mark.slow
@@ -66,6 +78,10 @@ def test_seed_then_root_cause_identifies_the_planted_root(seeded):
     assert body["status"] == "ROOT_CAUSE_IDENTIFIED"
     assert body["root_cause"] == "db-pool"
     assert "notification-service" in body["anomalous_services"]
+    # db-pool failed first and explains every other anomalous service.
+    assert set(body["explained_services"]) == set(body["anomalous_services"]) - {"db-pool"}
+    assert [link["target"] for link in body["causal_chain"]][-1] == "notification-service"
+    assert 0.5 < body["confidence"] < 0.99
 
 
 @pytest.mark.slow
@@ -124,3 +140,27 @@ def test_incidents_detects_the_planted_cascade(seeded):
     first = incidents[0]
     assert abs(datetime.fromisoformat(first["start"]) - incident) <= timedelta(minutes=2)
     assert set(seed["services"]) <= set(first["services"])
+
+
+def test_demo_seed_has_a_cooldown(client, monkeypatch):
+    import time
+
+    monkeypatch.setattr(main_module, "_last_seed_at", time.monotonic())
+    response = client.post("/demo/seed")
+    assert response.status_code == 429
+    assert client.get("/api/overview").json()["seeded"] is False
+
+
+def test_demo_seed_can_be_disabled(client, monkeypatch):
+    monkeypatch.setattr(main_module, "ALLOW_DEMO_SEED", False)
+    assert client.post("/demo/seed").status_code == 403
+
+
+@pytest.mark.slow
+def test_root_cause_snaps_incident_time_to_the_minute(seeded):
+    client, seed = seeded
+    incident = datetime.fromisoformat(seed["incident_time"])
+    a = client.get("/api/root-cause", params={"incident_time": (incident + timedelta(seconds=7)).isoformat()})
+    b = client.get("/api/root-cause", params={"incident_time": (incident + timedelta(seconds=41)).isoformat()})
+    assert a.json()["incident_time"] == b.json()["incident_time"]
+    assert a.json()["root_cause"] == "db-pool"

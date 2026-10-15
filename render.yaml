@@ -1,0 +1,14 @@
+# Render Blueprint for a public demo: https://render.com/docs/blueprint-spec
+# New > Blueprint > pick this repo. The free plan has an ephemeral disk and
+# sleeps when idle, so the demo dataset is reseeded on every start.
+services:
+  - type: web
+    name: causeway
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: CAUSEWAY_DB
+        value: /tmp/causeway.db
+      - key: CAUSEWAY_SEED_ON_START
+        value: "1"

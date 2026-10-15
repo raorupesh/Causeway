@@ -13,8 +13,12 @@ wheels/
 .pytest_cache/
 
 # Local SQLite span store
-causeway.db
+causeway.db*
 
 # Frontend
 frontend/node_modules/
 frontend/dist/
+
+# Dashboard capture scratch output
+docs/screens/.frames/
+docs/screens/.recordings/

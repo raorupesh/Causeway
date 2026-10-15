@@ -1,0 +1,54 @@
+# Full demo stack: synthetic services emit real OpenTelemetry traces through
+# an OTel Collector into Causeway.
+#
+#   docker compose up --build        then open http://localhost:8000
+#
+# The emitter backfills 24h of history (22h normal, then a db-pool cascade)
+# and keeps streaming live traffic every minute. To send your own services'
+# traces instead, point their OTLP exporter at localhost:4317 (gRPC) or
+# localhost:4318 (HTTP) and drop the emitter: `docker compose up causeway otel-collector`.
+
+services:
+  causeway:
+    build: .
+    image: causeway:latest
+    ports:
+      - "8000:8000"
+    environment:
+      CAUSEWAY_REFRESH_SECONDS: "30"
+    volumes:
+      - causeway-data:/data
+    restart: unless-stopped
+
+  otel-collector:
+    image: otel/opentelemetry-collector:0.120.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./deploy/otel-collector.yaml:/etc/otelcol/config.yaml:ro
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+    depends_on:
+      causeway:
+        condition: service_healthy
+    restart: unless-stopped
+
+  emitter:
+    build: .
+    image: causeway:latest
+    depends_on:
+      causeway:
+        condition: service_healthy
+      otel-collector:
+        condition: service_started
+    command:
+      - python
+      - -m
+      - causeway.synthetic.emitter
+      - --endpoint=http://otel-collector:4318
+      - --causeway-url=http://causeway:8000
+      - --live
+    restart: on-failure
+
+volumes:
+  causeway-data:

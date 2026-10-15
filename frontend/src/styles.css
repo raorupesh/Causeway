@@ -122,21 +122,7 @@ h3 {
 .brand__mark {
   width: 34px;
   height: 34px;
-}
-
-.brand__mark circle:nth-child(1) {
-  fill: var(--critical);
-}
-.brand__mark circle:nth-child(2) {
-  fill: var(--degraded);
-}
-.brand__mark circle:nth-child(3) {
-  fill: var(--healthy);
-}
-.brand__mark path {
-  stroke: var(--text-3);
-  stroke-width: 2;
-  stroke-linecap: round;
+  flex-shrink: 0;
 }
 
 .topbar__actions {
@@ -280,6 +266,11 @@ h3 {
   font-size: 13px;
 }
 
+.banner--info {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
 .banner--error {
   background: var(--critical-soft);
   border: 1px solid var(--critical);
@@ -299,6 +290,22 @@ h3 {
 .empty p {
   color: var(--text-2);
   margin: 0 0 20px;
+}
+
+.empty .empty__otlp {
+  margin-top: 28px;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.empty code {
+  font-family: var(--mono);
+  font-size: 12px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--surface-2);
+  color: var(--text);
+  overflow-wrap: anywhere;
 }
 
 .spinner {

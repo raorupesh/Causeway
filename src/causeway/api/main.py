@@ -1,42 +1,105 @@
 from __future__ import annotations
 
+import hmac
 import os
+import threading
+import time
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from causeway.db.repository import SpanRepository
+from causeway.ingest import otlp
 from causeway.pipeline import NoDataError, Pipeline, SeriesBundle
 from causeway.synthetic.generator import generate_incident, generate_normal_traffic
 
-app = FastAPI(title="Causeway")
+
+@asynccontextmanager
+async def _lifespan(_: FastAPI):
+    # A hosted demo on ephemeral storage comes back up empty after every
+    # restart; CAUSEWAY_SEED_ON_START=1 reseeds it in the background.
+    if SEED_ON_START and repo.get_time_range() is None:
+        threading.Thread(target=lambda: (seed_demo(), get_pipeline().warm()), daemon=True).start()
+    yield
+
+
+app = FastAPI(title="Causeway", lifespan=_lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[o.strip() for o in os.environ.get("CAUSEWAY_CORS_ORIGINS", "*").split(",")],
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-repo = SpanRepository()
+repo = SpanRepository(os.environ.get("CAUSEWAY_DB", "causeway.db"))
 
 DEMO_SERVICES = ["db-pool", "auth-service", "payment-service", "cart-service", "notification-service"]
-TOTAL_HOURS = 24
-NORMAL_HOURS = 22  # portion of the window used as the causal-graph / anomaly-detector baseline
+DEMO_HOURS = 24
+DEMO_BASELINE_HOURS = 22
+# Analysis window, and the oldest part of it used as the causal-graph /
+# anomaly-detector baseline. The defaults match the demo dataset.
+TOTAL_HOURS = int(os.environ.get("CAUSEWAY_WINDOW_HOURS", 24))
+NORMAL_HOURS = int(os.environ.get("CAUSEWAY_BASELINE_HOURS", 22))
+# After OTLP ingestion, rebuild derived data at most this often.
+REFRESH_SECONDS = float(os.environ.get("CAUSEWAY_REFRESH_SECONDS", 30))
+# Demo seeding wipes the store; disable it on a deployment fed by real traces.
+ALLOW_DEMO_SEED = os.environ.get("CAUSEWAY_ALLOW_DEMO_SEED", "1") != "0"
+SEED_ON_START = os.environ.get("CAUSEWAY_SEED_ON_START", "0") == "1"
+# Seeding is CPU-heavy; on a public demo, don't let it be triggered in a loop.
+SEED_COOLDOWN_SECONDS = float(os.environ.get("CAUSEWAY_SEED_COOLDOWN_SECONDS", 60))
+# When set, /v1/traces requires "Authorization: Bearer <token>". Exporters
+# send it via OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer <token>".
+INGEST_TOKEN = os.environ.get("CAUSEWAY_INGEST_TOKEN") or None
 
 _pipeline: Pipeline | None = None
+_pipeline_lock = threading.Lock()
+_pipeline_built_at = 0.0
+_stale = False  # spans ingested since _pipeline was created
+_seed_lock = threading.Lock()
+_last_seed_at: float | None = None
+# Bumped on every seed / ingest; the dashboard polls it to offer a reload.
+data_version = 0
 
 
 def get_pipeline() -> Pipeline:
     """The pipeline cache is tied to the current repo, so swapping `repo`
-    (as the tests do) or reseeding always starts from a fresh cache."""
-    global _pipeline
-    if _pipeline is None or _pipeline.repo is not repo:
-        _pipeline = Pipeline(repo, total_hours=TOTAL_HOURS, normal_hours=NORMAL_HOURS)
-    return _pipeline
+    (as the tests do) or reseeding always starts from a fresh cache.
+
+    After OTLP ingestion the pipeline is replaced at most every
+    REFRESH_SECONDS; the replacement keeps the causal graph and detector
+    when the baseline window they were fit on has not changed."""
+    global _pipeline, _pipeline_built_at, _stale
+    with _pipeline_lock:
+        if _pipeline is None or _pipeline.repo is not repo:
+            _pipeline = _new_pipeline()
+        elif _stale and time.monotonic() - _pipeline_built_at >= REFRESH_SECONDS:
+            _pipeline = _new_pipeline(previous=_pipeline)
+        return _pipeline
+
+
+def _new_pipeline(previous: Pipeline | None = None) -> Pipeline:
+    global _pipeline_built_at, _stale
+    _pipeline_built_at = time.monotonic()
+    _stale = False
+    pipeline = Pipeline(repo, total_hours=TOTAL_HOURS, normal_hours=NORMAL_HOURS, previous=previous)
+    pipeline.data_version = data_version
+    return pipeline
+
+
+def _data_changed(reset: bool) -> None:
+    global _pipeline, _stale, data_version
+    with _pipeline_lock:
+        data_version += 1
+        if reset:
+            _pipeline = None
+        else:
+            _stale = True
 
 
 @app.exception_handler(NoDataError)
@@ -70,18 +133,84 @@ def health():
     return {"status": "ok"}
 
 
+@app.post("/v1/traces")
+async def ingest_otlp_traces(request: Request, background_tasks: BackgroundTasks):
+    """OTLP/HTTP trace receiver (protobuf or JSON, optionally gzipped).
+
+    Point an OpenTelemetry SDK exporter or Collector `otlphttp` exporter at
+    this server: OTEL_EXPORTER_OTLP_ENDPOINT=http://<host>:8000"""
+    _check_ingest_token(request)
+    body = await _read_body(request, otlp.MAX_REQUEST_BYTES)
+    try:
+        data = otlp.decompress(body, request.headers.get("content-encoding"))
+        result = otlp.decode(data, request.headers.get("content-type"))
+    except otlp.OtlpDecodeError as exc:
+        status = 415 if "unsupported" in str(exc) else 400
+        raise HTTPException(status, str(exc))
+
+    if result.spans:
+        await run_in_threadpool(repo.insert_spans, result.spans)
+        _data_changed(reset=False)
+        background_tasks.add_task(lambda: get_pipeline().warm(graph=False))
+
+    content, media_type = otlp.success_response(request.headers.get("content-type"))
+    return Response(content=content, media_type=media_type)
+
+
+def _check_ingest_token(request: Request) -> None:
+    if INGEST_TOKEN is None:
+        return
+    supplied = request.headers.get("authorization", "")
+    if not hmac.compare_digest(supplied.encode(), f"Bearer {INGEST_TOKEN}".encode()):
+        raise HTTPException(401, "Missing or invalid ingest token")
+
+
+async def _read_body(request: Request, limit: int) -> bytes:
+    """The request body, refusing anything over `limit` bytes before it is
+    all in memory."""
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > limit:
+        raise HTTPException(413, "Request body too large")
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > limit:
+            raise HTTPException(413, "Request body too large")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 @app.post("/demo/seed")
 def seed_demo_data(background_tasks: BackgroundTasks):
     """Generate synthetic normal traffic plus a planted cascading incident
     and store it, so the pipeline can be exercised without a real tracing
     backend. The causal graph is then precomputed in the background."""
-    global _pipeline
+    global _last_seed_at
+    if not ALLOW_DEMO_SEED:
+        raise HTTPException(403, "Demo seeding is disabled on this server")
+    if not _seed_lock.acquire(blocking=False):
+        raise HTTPException(429, "Demo data is already being generated")
+    try:
+        now = time.monotonic()
+        if _last_seed_at is not None and now - _last_seed_at < SEED_COOLDOWN_SECONDS:
+            wait = int(SEED_COOLDOWN_SECONDS - (now - _last_seed_at)) + 1
+            raise HTTPException(429, f"Demo data was just regenerated; try again in {wait}s")
+        result = seed_demo()
+        _last_seed_at = time.monotonic()
+    finally:
+        _seed_lock.release()
+    background_tasks.add_task(get_pipeline().warm)
+    return result
+
+
+def seed_demo() -> dict:
     now_utc = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
-    window_start = now_utc - timedelta(hours=TOTAL_HOURS)
-    incident_time = window_start + timedelta(hours=NORMAL_HOURS)
+    window_start = now_utc - timedelta(hours=DEMO_HOURS)
+    incident_time = window_start + timedelta(hours=DEMO_BASELINE_HOURS)
 
     spans = generate_normal_traffic(
-        DEMO_SERVICES, hours=TOTAL_HOURS, start=window_start, dependency_chain=DEMO_SERVICES
+        DEMO_SERVICES, hours=DEMO_HOURS, start=window_start, dependency_chain=DEMO_SERVICES
     )
     spans += generate_incident(
         DEMO_SERVICES,
@@ -92,9 +221,7 @@ def seed_demo_data(background_tasks: BackgroundTasks):
 
     repo.reset()
     repo.insert_spans(spans)
-
-    _pipeline = None
-    background_tasks.add_task(get_pipeline().warm)
+    _data_changed(reset=True)
 
     return {
         "services": DEMO_SERVICES,
@@ -108,13 +235,17 @@ def seed_demo_data(background_tasks: BackgroundTasks):
 def get_overview():
     """Everything the dashboard needs to lay out its time axis, plus whether
     the (slow) causal graph has finished building yet."""
-    if not repo.get_services():
-        return {"seeded": False}
+    if repo.get_time_range() is None:
+        return {"seeded": False, "data_version": data_version, "demo_seed": ALLOW_DEMO_SEED}
 
     pipeline = get_pipeline()
     bundle = pipeline.bundle()
     return {
         "seeded": True,
+        # The version this pipeline reflects, not the latest ingest: with
+        # refresh throttling, a reload only shows new data once this changes.
+        "data_version": pipeline.data_version,
+        "demo_seed": ALLOW_DEMO_SEED,
         "services": sorted(bundle.series),
         "window_start": bundle.window_start.isoformat(),
         "window_end": bundle.window_end.isoformat(),
@@ -140,6 +271,10 @@ def get_root_cause(incident_time: str | None = None):
     incident_dt = (
         _parse_time(incident_time, "incident_time") if incident_time else pipeline.baseline_end
     )
+    # Snap to the 1-minute bucket: reports are cached per incident time, so
+    # arbitrary timestamps would otherwise grow the cache without bound.
+    bundle = pipeline.bundle()
+    incident_dt = bundle.timestamps[bundle.index_of(incident_dt)]
     report = pipeline.root_cause(incident_dt)
 
     return {
@@ -149,6 +284,7 @@ def get_root_cause(incident_time: str | None = None):
         "confidence": report.confidence,
         "causal_chain": report.causal_chain,
         "anomalous_services": report.anomalous_services,
+        "explained_services": report.explained_services,
         "total_propagation_minutes": report.total_propagation_minutes,
         "message": report.message,
     }

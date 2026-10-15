@@ -5,7 +5,7 @@
  */
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, rm } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import assert from 'node:assert/strict';
@@ -142,6 +142,28 @@ try {
     await page.screenshot({ path: filenamePath });
     console.log(filenamePath);
   }
+
+  // README GIF: one frame per replay minute, from the last all-green minute
+  // through the full cascade, assembled by scripts/make_gif.py.
+  const frames = path.join(out, '.frames');
+  await rm(frames, { recursive: true, force: true });
+  await mkdir(frames, { recursive: true });
+  const first = Math.max(0, healthy - 2);
+  const last = Math.min(series.timestamps.length - 1, full + 8);
+  for (let index = first; index <= last; index++) {
+    await seek(page, index);
+    const hold = index === first ? 1500 : index === last ? 3500 : 650;
+    const name = `${String(index - first).padStart(3, '0')}-${hold}.png`;
+    await page.screenshot({ path: path.join(frames, name) });
+  }
+  await new Promise((resolve, reject) => {
+    const gif = spawn(process.env.UV ?? 'uv',
+      ['run', 'python', 'scripts/make_gif.py', frames, path.join(out, 'replay.gif')],
+      { cwd: root, windowsHide: true, stdio: ['ignore', 'inherit', 'inherit'] });
+    gif.on('error', reject);
+    gif.on('exit', code => code === 0 ? resolve() : reject(new Error(`make_gif exited ${code}`)));
+  });
+  await rm(frames, { recursive: true, force: true });
   await context.close();
 
   // A separate context keeps seeding and screenshot setup out of the video.

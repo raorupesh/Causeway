@@ -1,0 +1,13 @@
+.git
+.github
+.venv
+**/__pycache__
+.pytest_cache
+causeway.db*
+*.log
+frontend/node_modules
+frontend/dist
+frontend/*.tsbuildinfo
+docs
+scripts
+tests

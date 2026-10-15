@@ -22,6 +22,8 @@ type SpanKey = keyof typeof SPANS;
 const PRE_ROLL = 8;
 /** Real milliseconds per simulated minute at 1× speed. */
 const TICK_MS = 700;
+/** How often to check for newly ingested traces. */
+const POLL_MS = 15_000;
 
 export default function App() {
   const [overview, setOverview] = useState<Overview | null>(null);
@@ -34,6 +36,7 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [seeding, setSeeding] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
+  const [newData, setNewData] = useState(false);
 
   const [mode, setMode] = useState<Mode>('replay');
   const [cursor, setCursor] = useState(0);
@@ -51,6 +54,7 @@ export default function App() {
     setError(null);
     setGraph(null);
     setReport(null);
+    setNewData(false);
 
     (async () => {
       try {
@@ -104,6 +108,26 @@ export default function App() {
       cancelled = true;
     };
   }, [reloadKey]);
+
+  // Traces can keep arriving over OTLP. Poll the data version: load the
+  // first data automatically, but only offer a reload once a dataset is on
+  // screen, so new traces never yank the replay out from under the user.
+  const loadedVersion = overview?.data_version;
+  const loadedSeeded = overview?.seeded;
+  useEffect(() => {
+    if (loadedVersion === undefined) return;
+    const id = window.setInterval(async () => {
+      try {
+        const ov = await api.getOverview();
+        if (ov.data_version === loadedVersion) return;
+        if (loadedSeeded) setNewData(true);
+        else if (ov.seeded) setReloadKey((k) => k + 1);
+      } catch {
+        // transient; the next poll retries
+      }
+    }, POLL_MS);
+    return () => window.clearInterval(id);
+  }, [loadedVersion, loadedSeeded]);
 
   const incident = incidents[incidentIdx] ?? null;
 
@@ -283,12 +307,7 @@ export default function App() {
     <div className="app">
       <header className="topbar">
         <div className="brand">
-          <svg viewBox="0 0 32 32" className="brand__mark" aria-hidden>
-            <circle cx="8" cy="8" r="4.5" />
-            <circle cx="24" cy="16" r="4.5" />
-            <circle cx="8" cy="24" r="4.5" />
-            <path d="M12 10 L20 14 M20 18 L12 22" />
-          </svg>
+          <img src="/icon.svg" className="brand__mark" alt="" />
           <div>
             <h1>Causeway</h1>
             <p>Datadog shows you what broke. Causeway shows you why.</p>
@@ -306,7 +325,7 @@ export default function App() {
               </button>
             </div>
           )}
-          {overview?.seeded && (
+          {overview?.seeded && overview.demo_seed && (
             <button className="btn" onClick={seed} disabled={seeding}>
               {seeding ? 'Generating…' : 'Regenerate demo data'}
             </button>
@@ -323,23 +342,42 @@ export default function App() {
         </div>
       )}
 
+      {newData && (
+        <div className="banner banner--info">
+          <strong>New traces received.</strong> Reload to analyze them.
+          <button className="btn btn--small" onClick={() => setReloadKey((k) => k + 1)}>
+            Reload
+          </button>
+        </div>
+      )}
+
       {overview && !overview.seeded && (
         <div className="empty">
           <h2>No traces yet</h2>
-          <p>
-            Generate 24 hours of synthetic traffic across five services, with a planted
-            database-pool exhaustion that cascades through the system. Causeway learns the causal
-            structure from the first 22 hours and then explains the incident.
+          {overview.demo_seed && (
+            <>
+              <p>
+                Generate 24 hours of synthetic traffic across five services, with a planted
+                database-pool exhaustion that cascades through the system. Causeway learns the
+                causal structure from the first 22 hours and then explains the incident.
+              </p>
+              <button className="btn btn--primary" onClick={seed} disabled={seeding}>
+                {seeding ? (
+                  <>
+                    <span className="spinner" /> Generating traces…
+                  </>
+                ) : (
+                  'Generate demo data'
+                )}
+              </button>
+            </>
+          )}
+          <p className="empty__otlp">
+            {overview.demo_seed ? 'Or send' : 'Send'} OpenTelemetry traces over OTLP/HTTP to{' '}
+            <code>{window.location.origin}/v1/traces</code>, e.g. set{' '}
+            <code>OTEL_EXPORTER_OTLP_ENDPOINT={window.location.origin}</code>. This page loads
+            them as soon as they arrive.
           </p>
-          <button className="btn btn--primary" onClick={seed} disabled={seeding}>
-            {seeding ? (
-              <>
-                <span className="spinner" /> Generating traces…
-              </>
-            ) : (
-              'Generate demo data'
-            )}
-          </button>
         </div>
       )}
 

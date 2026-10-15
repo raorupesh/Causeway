@@ -129,6 +129,12 @@ export function RootCausePanel(props: Props) {
                     first anomalous {formatClock(times[rootOnset])}
                   </span>
                 )}
+                {report!.anomalous_services.length > 1 && (
+                  <span className="finding__meta">
+                    explains {report!.explained_services.length} of{' '}
+                    {report!.anomalous_services.length - 1} other anomalous services
+                  </span>
+                )}
               </button>
 
               <h3 className="panel__subhead">Causal chain</h3>
