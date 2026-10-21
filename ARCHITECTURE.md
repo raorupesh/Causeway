@@ -111,8 +111,12 @@ anomalous minute, so it starts at onset rather than at confirmation.
 
 ## 5. Root cause scoring
 
-Input: the causal graph, plus each service's **anomaly onset** (its first
-anomalous minute in the 15 minutes after the incident time).
+Input: the causal graph, plus each service's **anomaly onset**: the first
+minute of a *sustained* anomaly (two or more consecutive anomalous minutes)
+starting within 15 minutes after the incident time. Lone anomalous minutes
+are ignored. At 2% contamination they are routine noise, and one landing just
+before a service's real failure would make it look like it failed earlier
+than it did, scrambling the order the scorer relies on.
 
 **Candidates are anomalous services only.** A service that never misbehaved
 cannot be the root cause, however many edges leave it. (An earlier version

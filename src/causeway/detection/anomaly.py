@@ -18,10 +18,12 @@ class IsolationForestDetector:
     small datasets, and is fast enough for interactive use.
     """
 
-    def __init__(self, contamination: float = 0.02):
+    def __init__(self, contamination: float = 0.02, min_run: int = 2):
         self.models: dict[str, IsolationForest] = {}
         self.scalers: dict[str, StandardScaler] = {}
         self.contamination = contamination
+        # Consecutive anomalous minutes that count as a real anomaly onset.
+        self.min_run = min_run
 
     def train(self, service: str, normal_windows: list[MetricWindow]) -> None:
         X = self._windows_to_features(normal_windows)
@@ -95,8 +97,8 @@ class IsolationForestDetector:
         incident_time: datetime,
         lookahead_minutes: int = 15,
     ) -> list[str]:
-        """Return services with at least one anomalous window in
-        [incident_time, incident_time + lookahead_minutes].
+        """Return services with a sustained anomaly (see anomaly_onsets)
+        starting in [incident_time, incident_time + lookahead_minutes].
 
         A single point-in-time check would miss services whose onset lags
         behind the incident start (as happens in a cascading failure), so
@@ -110,15 +112,27 @@ class IsolationForestDetector:
         incident_time: datetime,
         lookahead_minutes: int = 15,
     ) -> dict[str, datetime]:
-        """For each service with an anomalous window in
+        """For each service with a sustained anomaly starting in
         [incident_time, incident_time + lookahead_minutes], the timestamp of
         its first anomalous window. Root cause analysis uses the onsets to
-        check that a candidate failed before the services it explains."""
+        check that a candidate failed before the services it explains.
+
+        Sustained means at least `min_run` consecutive anomalous windows,
+        the same rule that makes a service CRITICAL on the dashboard. At 2%
+        contamination a lone anomalous minute is routine noise, and taking
+        one as an onset would put a service's failure minutes too early."""
         onsets: dict[str, datetime] = {}
         for service, ts in current_metrics.items():
-            for w in self._windows_in_range(service, ts, incident_time, lookahead_minutes):
-                if self.score(service, w).is_anomalous:
-                    onsets[service] = w.timestamp
+            # One extra minute so a run starting at the end of the lookahead
+            # can still be confirmed.
+            windows = self._windows_in_range(service, ts, incident_time, lookahead_minutes + 1)
+            flags = [self.score(service, w).is_anomalous for w in windows]
+            last_start = incident_time + timedelta(minutes=lookahead_minutes)
+            for i in range(len(windows) - self.min_run + 1):
+                if windows[i].timestamp > last_start:
+                    break
+                if all(flags[i : i + self.min_run]):
+                    onsets[service] = windows[i].timestamp
                     break
         return onsets
 

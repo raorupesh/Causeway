@@ -95,3 +95,33 @@ def test_refreshed_pipeline_retrains_while_baseline_is_still_filling(tmp_path):
     refreshed = Pipeline(repo, total_hours=2, normal_hours=1, previous=first)
 
     assert refreshed.detector() is not detector
+
+
+def test_anomaly_onset_ignores_a_lone_noise_minute():
+    """A one-minute blip before the real failure must not count as the
+    onset: it would put the service's failure too early and scramble the
+    order root cause analysis relies on."""
+    from causeway.detection.anomaly import IsolationForestDetector
+    from causeway.models import AnomalyScore, ServiceTimeSeries
+
+    start = datetime(2026, 1, 1, 12, 0)
+    #               blip            sustained from minute 5
+    flags = [False, True, False, False, False, True, True, True, False, False]
+    ts = ServiceTimeSeries(
+        service="svc",
+        timestamps=[start + timedelta(minutes=i) for i in range(len(flags))],
+        latency_p99=np.zeros(len(flags)),
+        error_rate=np.zeros(len(flags)),
+        throughput=np.zeros(len(flags)),
+    )
+    detector = IsolationForestDetector()
+    detector.score = lambda service, w: AnomalyScore(
+        service=service, is_anomalous=flags[int((w.timestamp - start).total_seconds() // 60)], score=0.0
+    )
+
+    onsets = detector.anomaly_onsets({"svc": ts}, start)
+    assert onsets == {"svc": start + timedelta(minutes=5)}
+
+    only_blips = [False, True, False, True, False, False, False, False, False, False]
+    flags[:] = only_blips
+    assert detector.anomaly_onsets({"svc": ts}, start) == {}
