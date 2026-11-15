@@ -3,6 +3,7 @@ name = "causeway"
 version = "0.2.0"
 description = "A root cause analyzer for distributed systems."
 readme = "README.md"
+license = "MIT"
 authors = [
     { name = "Rupeshwar Rao", email = "59244845+raorupesh@users.noreply.github.com" }
 ]
