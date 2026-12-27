@@ -1,4 +1,4 @@
-<img src="docs/branding/causeway-icon.svg" alt="Causeway logo" width="96" />
+![Causeway project preview](docs/branding/social-preview.png)
 
 # Causeway
 
